@@ -1,0 +1,180 @@
+# ============================================================
+# docker-compose.yml – Full stack: API, UI, Worker, DB, Redis
+# ============================================================
+# Usage:
+#   cp .env.example .env          # fill in your values
+#   docker compose up --build -d
+#   docker compose logs -f api
+# ============================================================
+
+version: "3.9"
+
+x-app-common: &app-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file: .env
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+  networks:
+    - saas-net
+
+services:
+
+  # ──────────────────────────────────────────────────────────
+  # PostgreSQL database
+  # ──────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: saas-postgres
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_DB: ${DB_NAME:-saas_db}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-saas_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - saas-net
+
+  # ──────────────────────────────────────────────────────────
+  # Redis (broker + result backend)
+  # ──────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: saas-redis
+    restart: unless-stopped
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - saas-net
+
+  # ──────────────────────────────────────────────────────────
+  # Database initialiser (runs once, then exits)
+  # ──────────────────────────────────────────────────────────
+  db-init:
+    <<: *app-common
+    container_name: saas-db-init
+    command: python setup_db.py
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────
+  # FastAPI backend
+  # ──────────────────────────────────────────────────────────
+  api:
+    <<: *app-common
+    container_name: saas-api
+    command: >
+      uvicorn app.main:app
+        --host 0.0.0.0
+        --port 8000
+        --workers 4
+        --log-level info
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+  # ──────────────────────────────────────────────────────────
+  # Streamlit frontend
+  # ──────────────────────────────────────────────────────────
+  ui:
+    <<: *app-common
+    container_name: saas-ui
+    command: >
+      streamlit run streamlit_app.py
+        --server.port=8501
+        --server.address=0.0.0.0
+        --server.headless=true
+        --browser.gatherUsageStats=false
+    ports:
+      - "8501:8501"
+    environment:
+      API_BASE_URL: http://api:8000
+    depends_on:
+      - api
+
+  # ──────────────────────────────────────────────────────────
+  # Celery worker (AI + report tasks)
+  # ──────────────────────────────────────────────────────────
+  worker:
+    <<: *app-common
+    container_name: saas-worker
+    command: >
+      celery -A app.tasks.celery_app worker
+        --loglevel=info
+        --concurrency=4
+        --queues=ai,reports,emails
+    volumes:
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+
+  # ──────────────────────────────────────────────────────────
+  # Celery Beat scheduler (periodic tasks)
+  # ──────────────────────────────────────────────────────────
+  beat:
+    <<: *app-common
+    container_name: saas-beat
+    command: >
+      celery -A app.tasks.celery_app beat
+        --loglevel=info
+        --scheduler celery.beat:PersistentScheduler
+
+  # ──────────────────────────────────────────────────────────
+  # Flower – Celery monitoring UI
+  # ──────────────────────────────────────────────────────────
+  flower:
+    <<: *app-common
+    container_name: saas-flower
+    command: >
+      celery -A app.tasks.celery_app flower
+        --port=5555
+        --basic_auth=admin:flowerpassword
+    ports:
+      - "5555:5555"
+    depends_on:
+      - worker
+
+# ──────────────────────────────────────────────────────────
+# Volumes & Networks
+# ──────────────────────────────────────────────────────────
+volumes:
+  postgres-data:
+  redis-data:
+
+networks:
+  saas-net:
+    driver: bridge
